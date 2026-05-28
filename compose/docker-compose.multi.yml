@@ -1,0 +1,119 @@
+# ============================================================
+# Satisfactory — multi-server compose (multiple realms on one host)
+# ------------------------------------------------------------
+# Each `server-NN` service runs on its own ports AND its own
+# persistent volume. Satisfactory writes saves to a fixed path
+# under $HOME — so sharing one volume between servers would mean
+# they overwrite each other's worlds. Per-server volumes cost
+# extra disk (game files duplicated per instance) but keep saves
+# cleanly isolated.
+#
+# Each Satisfactory server wants 12-16 GB RAM, so two servers on
+# one host needs ≥ 32 GB. Validate against your hardware before
+# scaling further.
+# ============================================================
+
+x-image: &image
+  image: ghcr.io/steam-dedicated-server/satisfactory-docker:latest
+
+x-common: &common
+  <<: *image
+  restart: unless-stopped
+  stop_grace_period: 60s
+  init: false
+  security_opt:
+    - seccomp:unconfined
+  cap_add:
+    - SYS_NICE
+  ulimits:
+    nofile: { soft: 1048576, hard: 1048576 }
+    nproc: 65535
+  tmpfs:
+    - /tmp:size=512m
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+x-base-env: &base-env
+  BRANCH:            "public"
+  STEAM_USER:        "anonymous"
+  MAX_PLAYERS:       "4"
+  SERVER_IP:         "0.0.0.0"
+  GENERATE_SETTINGS: "true"
+  AUTO_PAUSE:        "True"
+  AUTO_SAVE_ON_DISCONNECT: "True"
+
+services:
+  server-01:
+    <<: *common
+    command: ["run"]
+    environment:
+      <<: *base-env
+      GAME_PORT:     "7777"
+      RELIABLE_PORT: "7778"
+    volumes:
+      - satisfactory-01:/mnt/steam
+    ports:
+      - "7777:7777/udp"
+      - "7777:7777/tcp"
+      - "7778:7778/tcp"
+    deploy:
+      resources:
+        limits: { cpus: "6.0", memory: 16G }
+        reservations: { cpus: "2.0", memory: 12G }
+    healthcheck:
+      test: ["CMD", "python3", "/opt/satisfactory/healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+  server-02:
+    <<: *common
+    command: ["run"]
+    environment:
+      <<: *base-env
+      GAME_PORT:     "7779"
+      RELIABLE_PORT: "7780"
+    volumes:
+      - satisfactory-02:/mnt/steam
+    ports:
+      - "7779:7779/udp"
+      - "7779:7779/tcp"
+      - "7780:7780/tcp"
+    deploy:
+      resources:
+        limits: { cpus: "6.0", memory: 16G }
+        reservations: { cpus: "2.0", memory: 12G }
+    healthcheck:
+      test: ["CMD", "python3", "/opt/satisfactory/healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
+
+  # Maintenance is per-volume (each server has its own install dir),
+  # so run them individually:
+  #   docker compose -f compose/docker-compose.multi.yml \
+  #     --profile maintenance run --rm install-01
+  install-01:
+    <<: *common
+    profiles: ["maintenance"]
+    restart: "no"
+    command: ["install"]
+    environment: { <<: *base-env }
+    volumes:
+      - satisfactory-01:/mnt/steam
+
+  install-02:
+    <<: *common
+    profiles: ["maintenance"]
+    restart: "no"
+    command: ["install"]
+    environment: { <<: *base-env }
+    volumes:
+      - satisfactory-02:/mnt/steam
+
+volumes:
+  satisfactory-01: { driver: local }
+  satisfactory-02: { driver: local }

@@ -1,0 +1,115 @@
+# ============================================================
+# Satisfactory — single-server production compose
+# ------------------------------------------------------------
+# Sized for a modest host: ~6 vCPU / 16 GB RAM / 40 GB SSD.
+# Satisfactory is a UE5 game — 12 GB RAM is the practical floor.
+#
+# Quick start:
+#   1. Edit the env values below (or override via an .env file in
+#      this directory / config/server.env on the volume).
+#   2. docker compose --profile maintenance run --rm install
+#   3. docker compose up -d server
+#   4. docker compose logs -f server
+#
+# Day-to-day:
+#   docker compose --profile maintenance run --rm update
+#   docker compose --profile maintenance run --rm backup
+#   docker compose ps                  # health
+#   docker compose down                # stop
+# ============================================================
+
+x-image: &image
+  image: ghcr.io/steam-dedicated-server/satisfactory-docker:latest
+  # To build locally instead:
+  # build:
+  #   context: ..
+  #   dockerfile: docker/Dockerfile
+
+x-common: &common
+  <<: *image
+  restart: unless-stopped
+  stop_grace_period: 60s            # flush autosave before SIGKILL
+  init: false                       # tini is baked into the image
+  security_opt:
+    - seccomp:unconfined            # steamcmd uses syscalls blocked by default
+  cap_add:
+    - SYS_NICE                      # for `renice -5` on the game thread
+  ulimits:
+    nofile:
+      soft: 1048576
+      hard: 1048576
+    nproc: 65535
+  volumes:
+    - satisfactory-data:/mnt/steam
+  tmpfs:
+    - /tmp:size=512m                # UE5 caches in /tmp — larger than UE4
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+x-env: &env
+  # ---- TUNING ----
+  BRANCH:            "public"            # or "experimental"
+  MAX_PLAYERS:       "4"
+  GAME_PORT:         "7777"
+  RELIABLE_PORT:     "7778"
+  SERVER_IP:         "0.0.0.0"
+  STEAM_USER:        "anonymous"
+  GENERATE_SETTINGS: "true"
+  AUTO_PAUSE:        "True"
+  AUTO_SAVE_ON_DISCONNECT: "True"
+
+services:
+  # ----- maintenance (one-shot, --profile maintenance) -----
+  install:
+    <<: *common
+    profiles: ["maintenance"]
+    restart: "no"
+    command: ["install"]
+    environment: *env
+
+  update:
+    <<: *common
+    profiles: ["maintenance"]
+    restart: "no"
+    command: ["update"]
+    environment: *env
+
+  backup:
+    <<: *common
+    profiles: ["maintenance"]
+    restart: "no"
+    command: ["backup"]
+    environment: *env
+
+  # ----- the actual game server -----
+  server:
+    <<: *common
+    command: ["run"]
+    environment: *env
+    ports:
+      # Satisfactory uses a single game port for both UDP traffic
+      # and the TCP HTTPS management API.
+      - "7777:7777/udp"
+      - "7777:7777/tcp"
+      - "7778:7778/tcp"
+    deploy:
+      resources:
+        limits:
+          cpus: "6.0"
+          memory: 16G
+        reservations:
+          cpus: "2.0"
+          memory: 12G
+    healthcheck:
+      test: ["CMD", "python3", "/opt/satisfactory/healthcheck.py"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s              # UE5 first start is slow
+
+volumes:
+  satisfactory-data:
+    driver: local
