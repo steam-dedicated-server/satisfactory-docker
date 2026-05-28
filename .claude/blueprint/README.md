@@ -59,7 +59,7 @@ Reusable patterns for shipping any Steam-based dedicated server (Rust, ARK, Valh
 ├── Makefile                   # task runner
 ├── README.md
 ├── LICENSE
-├── .dockerignore .gitignore .editorconfig .shellcheckrc .hadolint.yaml
+├── .dockerignore .gitignore .gitattributes .editorconfig .shellcheckrc .hadolint.yaml
 └── <game>-logo.jpg            # optional banner for the README
 ```
 
@@ -99,7 +99,9 @@ Key flags:
 
 ### Healthcheck — protocol probe
 
-Default template uses the Steam A2S query (works for any Source-engine game, plus a wide list of Source-SDK derivatives):
+The probe structure is the same regardless of protocol: `socket` (or `http.client`) → send → recv → parse → exit code 0 or 1. Pick the payload by what the server actually speaks.
+
+**A2S (Source-engine games — UDP query).** Works for Source-engine and a wide list of derivatives:
 
 ```python
 A2S_INFO = b"\xff\xff\xff\xffTSource Engine Query\x00"
@@ -108,11 +110,27 @@ data, _ = sock.recvfrom(2048)
 ok = data[:4] == b"\xff\xff\xff\xff" and data[4:5] in (b"I", b"A")
 ```
 
-For non-A2S games, **swap the probe payload but keep the structure** (socket + send + recv + parse + exit code). Examples:
+**HTTPS API (modern UE5 games — Satisfactory / V Rising / Palworld).** POST a JSON body to the management endpoint. The server typically ships a self-signed cert; disable verification because we're asserting reachability + liveness, not identity. `CERT_NONE` is appropriate here — the alternative is shipping a trust bundle, which is a maintenance burden the probe doesn't deserve:
 
-- **Rust** — similar UDP query format, slightly different payload
+```python
+ctx = ssl.create_default_context()
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT, context=ctx)
+conn.request("POST", "/api/v1",
+             body=json.dumps({"function": "HealthCheck", "data": {"clientCustomData": ""}}),
+             headers={"Content-Type": "application/json"})
+resp = conn.getresponse()
+payload = json.loads(resp.read())
+ok = resp.status == 200 and payload.get("data", {}).get("health") == "healthy"
+```
+
+Why HTTPS catches more than `pgrep`: a Satisfactory server can have the `FactoryServer-Linux-Shipping` process alive but its API loop frozen — `pgrep` returns 0, but no player can connect. The HTTPS round-trip catches this; `pgrep` doesn't.
+
+**Other protocol families** (swap the body, keep the structure):
+
+- **Rust** — UDP query similar to A2S, slightly different payload
 - **Valheim** — Steam A2S works on the query port
-- **Satisfactory** — HTTPS POST to `/api/v1` with `{"function":"HealthCheck"}` on the game port
 - **Minecraft (non-Steam, but same blueprint applies)** — server list ping over TCP
 
 Keep the probe in pure stdlib (`socket`, `ssl`, `http.client`, `json`) — no `pip install` in a healthcheck.
@@ -169,6 +187,31 @@ defaults.env  (lowest)  →  config/server.env  →  shell env  (highest)
 
 Two-line implementation: `set -o allexport; . file; set +o allexport`. Re-export so child processes inherit the values.
 
+### Game settings generation (INI templates → envsubst)
+
+Many UE games read their server config from one or more `.ini` files at startup — typically under `<game-dir>/Saved/Config/LinuxServer/`. Re-baking those INIs from environment variables on every start gives operators one consistent control surface (env vars / Secret) instead of a mix of "edit this INI inside the volume" and "set this env var".
+
+**Pattern:** ship `*.ini.template` files with `$VAR` placeholders in `config/templates/`, run `envsubst` against each at server start, and write to the LinuxServer config dir.
+
+```
+config/templates/
+  Engine.ini.template
+  Game.ini.template
+  GameUserSettings.ini.template
+  …
+
+scripts/lib/settings.sh
+  <cli>::settings::_apply_defaults    # `export VAR=${VAR:-default}` for every $VAR the templates reference
+  <cli>::settings::_render <name>     # envsubst < templates/$name.template > $dest/$name
+  <cli>::settings::compile            # public — _apply_defaults then _render each
+```
+
+**Games where this fits:** Satisfactory, ARK, Conan Exiles, 7 Days to Die, Project Zomboid — basically any UE-based dedicated server that exposes config via INI rather than just CLI flags. Skip the pattern if the game accepts everything via CLI (Last Oasis, Valheim) — no benefit.
+
+**Escape hatch:** an `GENERATE_SETTINGS=false` env should let the operator preserve hand-edits to INI files between restarts, while still letting some "hot" keys be patched in place (e.g. `MaxPlayers`) — that way capping slots doesn't require a full re-render.
+
+**Why not bake all the defaults into `defaults.env`?** envsubst leaves `$UNSET_VAR` as the literal string in the output — which produces broken INI lines. The cleaner pattern is `export VAR=${VAR:-default}` inside the settings library so the rendering still works when a user supplies only a partial override.
+
 ---
 
 ## Deployment patterns
@@ -202,11 +245,32 @@ Two-line implementation: `set -o allexport; . file; set +o allexport`. Re-export
 | Container `securityContext` | `seccompProfile: Unconfined`, `capabilities.add: [SYS_NICE]` for renice |
 | Probes | startup / liveness / readiness — all `exec` the same healthcheck.py |
 
+### Multi-server on one host: shared vs per-server volume
+
+Where the game writes saves decides the multi-server layout:
+
+| Save location | Multi-server strategy | Disk cost | Examples |
+|---|---|---|---|
+| Inside install dir (`<INSTALL_DIR>/<game-dir>/Saved/`) | **One shared volume** — install/update once, run N server services with different ports | 1× game install | Last Oasis, ARK |
+| Under `$HOME` at a fixed relative path | **One volume per server** — each container needs its own `$HOME/.config/...` namespace | N× game install | Satisfactory (`$HOME/.config/Epic/FactoryGame/Saved/`), some other UE5 titles |
+
+The save-in-HOME case is the trap: if two compose services share `/mnt/steam`, both servers write into the same save path and clobber each other's worlds — but the second one starts fine, healthcheck passes, and the symptom is "missing buildings after a restart." Use per-server volumes (`satisfactory-01`, `satisfactory-02`) and accept the extra disk. Document this trade-off in the project's compose `multi.yml`.
+
+K8s analogue: one PVC per realm Deployment when saves live in `$HOME`; one shared PVC across replicas-1 Deployments when saves live in the install dir.
+
 ### UID/GID
 
 **UID 1000, GID 1001.** A common convention across Steam-server images (originating with Deradon's Last Oasis images and adopted widely). Many existing PVCs are already owned `1000:1001` — using `1000:1000` invites migration headaches when inheriting state from another image.
 
 Ubuntu 24.04 ships a default `ubuntu` user at UID 1000 — `userdel --remove ubuntu` first, then create the runtime user (conventionally `steam`) at 1000:1001.
+
+**PUID/PGID trade-off.** Some upstream images (Linuxserver.io / `cm2network`-style) take `PUID`/`PGID` env vars and `usermod`/`groupmod` at startup, then drop privileges. That's friendlier for **bind-mounting host directories** (the operator picks the host UID) but requires the container to start as **root**, which is a security regression. The blueprint defaults to baked-in 1000:1001 because:
+
+- K8s PVCs are accessed by `fsGroup`/`runAsUser` at the pod level — runtime UID drift doesn't help
+- Named volumes (Docker / Compose) are owned by whatever wrote them first — UID inside the image only matters once
+- Running as non-root from PID 1 is one less thing for a security scan to flag
+
+Offer PUID/PGID only when bind-mounts are the primary use case AND the operator can't pre-`chown` the host dir.
 
 ---
 
@@ -214,9 +278,6 @@ Ubuntu 24.04 ships a default `ubuntu` user at UID 1000 — `userdel --remove ubu
 
 ```yaml
 # .github/workflows/ci.yml
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"   # opt in early to Node 24
-
 jobs:
   lint:
     - shellcheck (scripts/)
@@ -226,10 +287,14 @@ jobs:
     - docker/build-push-action with type=gha cache, push: false, smoke-test `cli version` and `cli help`
 
 # .github/workflows/release.yml
-on: push: tags: [v*.*.*]
+"on": push: tags: [v*.*.*]
 - docker/metadata-action → semver tags + latest
 - docker/build-push-action → push to GHCR with provenance + SBOM
 ```
+
+**Quote the workflow `on:` key.** YAML 1.1 parses `on`, `off`, `yes`, `no` as booleans, so yamllint's default `truthy` rule reports the unquoted `on:` at line 3 of every workflow. Write it as `"on":` to keep the rule happy without changing behavior — GitHub Actions reads the file as YAML but treats the trigger key as a string either way.
+
+**Skip `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24`.** It was tempting as a Node 24 canary, but the practical effect is a "Node.js 20 is deprecated… being forced to run on Node.js 24" warning on every single CI run for every JS action you reference (checkout / setup-buildx / build-push / hadolint). The canary value is small (these actions are JS-only and run fine on Node 24) and the noise isn't worth it. When GitHub finishes removing Node 20 from runners (late 2026), JS actions auto-upgrade to Node 24 anyway, and by then most maintainers will have published Node 24-native majors to pin.
 
 `.shellcheckrc` essentials:
 ```
@@ -250,6 +315,13 @@ rules:
   colons:  { max-spaces-after: -1 }
   commas:  { max-spaces-after: -1 }
 ```
+
+`.gitattributes` for cross-platform projects (Windows porters in particular):
+```
+* text=auto eol=lf
+*.{jpg,jpeg,png,gif,ico,webp,zip,tar,gz} binary
+```
+Without this every commit on Windows emits `warning: LF will be replaced by CRLF` for every text file the repo touches.
 
 ---
 
@@ -350,6 +422,30 @@ When porting to a new game, find the official setup guide and copy the backend U
 ### 6. Volume / UID mismatch
 
 If the image uses `/data` but the K8s PVC mounts at `/mnt/steam`, the install writes into a tmpfs that vanishes between commands. The next `run` looks at an empty install dir and reports "binary not found." Pick **one** path, document it in the Dockerfile `VOLUME` directive and in `defaults.env`, and use it everywhere.
+
+### 7. Branch / beta toggle
+
+Several games ship a stable plus one or more parallel branches through SteamCMD's `-beta` flag. Operators want a one-knob switch (`BRANCH=public` ↔ `BRANCH=experimental`) — bake that in from day one:
+
+```bash
+steamcmd \
+  +force_install_dir "$INSTALL_DIR" \
+  +login "$STEAM_USER" \
+  +app_update "$STEAM_APP_ID" -beta "$BRANCH" validate \
+  +quit
+```
+
+Examples (canonical branch names you'll find on the game's beta page):
+
+| Game | Stable | Beta |
+|---|---|---|
+| Satisfactory | `public` | `experimental` |
+| Valheim | `public` | `public-test` |
+| Conan Exiles | `public` | `testlive` |
+| Rust | `public` | `staging`, `prerelease` |
+| ARK: Survival Ascended | `public` | (none typical) |
+
+Switching branches at runtime means re-running `install` against the new branch — the depot files differ. Document this in your `k8s/README.md` as a "branch-switch recipe" (patch Secret → delete install Job → re-apply → restart Deployment).
 
 ---
 

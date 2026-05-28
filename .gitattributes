@@ -1,0 +1,22 @@
+# Normalize line endings to LF on commit; check out native on the
+# working tree only when needed (none in this repo). This kills the
+# "LF will be replaced by CRLF" warnings on Windows commits.
+* text=auto eol=lf
+
+# Shell + Python: always LF (would break on CRLF anyway).
+*.sh    text eol=lf
+*.py    text eol=lf
+*.bash  text eol=lf
+
+# Common binary types — never run line-ending normalization.
+*.jpg   binary
+*.jpeg  binary
+*.png   binary
+*.gif   binary
+*.ico   binary
+*.webp  binary
+*.zip   binary
+*.tar   binary
+*.gz    binary
+*.tgz   binary
+*.7z    binary
