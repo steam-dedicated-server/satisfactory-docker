@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: satisfactory-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      # Satisfactory install ≈ 15 Gi; saves grow modestly. 25 Gi leaves
+      # room for one big-world save plus a few backup tarballs.
+      storage: 25Gi

@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: satisfactory-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate                       # PVC is RWO + hostPort claim; never run two pods
+  selector:
+    matchLabels:
+      app: satisfactory-server
+  template:
+    metadata:
+      labels:
+        app: satisfactory-server
+    spec:
+      # Optional: pin to a beefy node when running alongside other
+      # workloads. Drop or change the value.
+      # nodeSelector:
+      #   satisfactory: server
+
+      hostNetwork: true                  # game ports come straight off the node IP
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 60  # let FactoryServer flush saves on SIGTERM
+
+      # Match the image's `steam` user (UID 1000, GID 1001).
+      # fsGroup must live at pod level — not on the container.
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1001
+        fsGroup: 1001
+
+      initContainers:
+        # PVCs are often provisioned root-owned; fix that before the
+        # main container starts so steamcmd / FactoryServer can write.
+        - name: fix-permissions
+          image: busybox:1.36
+          securityContext:
+            runAsUser: 0
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              mkdir -p /mnt/steam/backups
+              chown -R 1000:1001 /mnt/steam
+              chmod -R 775 /mnt/steam
+          volumeMounts:
+            - name: data
+              mountPath: /mnt/steam
+
+      containers:
+        - name: server
+          image: ghcr.io/steam-dedicated-server/satisfactory-docker:latest
+          imagePullPolicy: Always
+          args: ["run"]
+          envFrom:
+            - secretRef:
+                name: satisfactory-config
+          ports:
+            # Satisfactory: one game port for UDP + the HTTPS management
+            # API on TCP, plus the reliable-messaging TCP port.
+            - { name: game,     containerPort: 7777, protocol: UDP, hostPort: 7777 }
+            - { name: game-tcp, containerPort: 7777, protocol: TCP, hostPort: 7777 }
+            - { name: reliable, containerPort: 7778, protocol: TCP, hostPort: 7778 }
+          resources:
+            # UE5 — be generous. Adjust to your node.
+            requests: { cpu: "2", memory: "12Gi" }
+            limits:   { cpu: "6", memory: "16Gi" }
+          securityContext:
+            seccompProfile: { type: Unconfined }
+            # SYS_NICE lets the entry-point renice FactoryServer to -5
+            # so the game thread wins scheduler conflicts on busy
+            # nodes. Without it the renice silently no-ops.
+            capabilities:
+              add: ["SYS_NICE"]
+          startupProbe:
+            exec: { command: ["python3", "/opt/satisfactory/healthcheck.py"] }
+            failureThreshold: 60                # UE5 cold boot is slow
+            periodSeconds: 10
+          livenessProbe:
+            exec: { command: ["python3", "/opt/satisfactory/healthcheck.py"] }
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            exec: { command: ["python3", "/opt/satisfactory/healthcheck.py"] }
+            periodSeconds: 15
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /mnt/steam
+
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: satisfactory-data
