@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# sat — Satisfactory dedicated server CLI
+#
+# Single dispatcher used both in-container and on bare metal.
+# Sources libraries from ./lib and config from ../config.
+
+set -euo pipefail
+IFS=$'\n\t'
+
+readonly SAT_VERSION="0.1.0"
+
+SAT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly SAT_ROOT
+readonly SAT_LIB="$SAT_ROOT/scripts/lib"
+readonly SAT_CONFIG_DIR="$SAT_ROOT/config"
+readonly SAT_HEALTHCHECK="$SAT_ROOT/healthcheck.py"
+
+# shellcheck source=lib/common.sh
+. "$SAT_LIB/common.sh"
+# shellcheck source=lib/config.sh
+. "$SAT_LIB/config.sh"
+# shellcheck source=lib/steam.sh
+. "$SAT_LIB/steam.sh"
+# shellcheck source=lib/settings.sh
+. "$SAT_LIB/settings.sh"
+# shellcheck source=lib/server.sh
+. "$SAT_LIB/server.sh"
+# shellcheck source=lib/backup.sh
+. "$SAT_LIB/backup.sh"
+
+sat::config::load
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  install)         sat::steam::install   "$@" ;;
+  update)          sat::steam::update    "$@" ;;
+  validate)        sat::steam::validate  "$@" ;;
+  login)           sat::steam::login     "$@" ;;
+  run|start)       sat::server::run      "$@" ;;
+  settings)        sat::settings::compile "$@" ;;
+  backup)          sat::backup::create   "$@" ;;
+  health)          exec python3 "$SAT_HEALTHCHECK" "$@" ;;
+  config)          sat::config::print ;;
+  shell)           exec bash -i ;;
+  version|-v)      echo "sat ${SAT_VERSION}" ;;
+  help|-h|--help)  sat::help ;;
+  *)
+    sat::log::error "Unknown command: $cmd"
+    sat::help >&2
+    exit 64
+    ;;
+esac
