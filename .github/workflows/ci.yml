@@ -1,6 +1,8 @@
 name: ci
 
-on:
+# Quoted to keep YAML 1.1 from parsing `on` as the boolean true
+# (yamllint `truthy` rule).
+"on":
   pull_request:
   push:
     branches: [main]
